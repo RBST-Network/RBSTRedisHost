@@ -1,0 +1,8 @@
+{
+  "id": "redishost",
+  "name": "RedisHostVelocity",
+  "version": "1.1.17",
+  "description": "Pure Java Redis-compatible host for Velocity",
+  "authors": ["RedisHostVelocity"],
+  "main": "net.redishost.velocity.RedisHostPlugin"
+}
