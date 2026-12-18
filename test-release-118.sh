@@ -27,6 +27,7 @@ specs=(
   net.robblestone.rbstsync.RegionSync128ExactScriptsTest
   net.redishost.velocity.RegionSync128IntegrationTest
   net.redishost.velocity.DiscordClaimIntegrationTest
+  net.redishost.velocity.RedisLifecycleTcpTest
 )
 for spec in "${specs[@]}"; do
   java -cp "$core_cp" "$spec"

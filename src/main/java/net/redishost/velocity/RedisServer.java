@@ -12,6 +12,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class RedisServer {
     private final LogSink logger;
@@ -20,6 +21,9 @@ public final class RedisServer {
     private final PubSubBroker broker = new PubSubBroker();
     private final Set<ClientSession> clients = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final ReentrantReadWriteLock commandGate = new ReentrantReadWriteLock(true);
+    private volatile boolean pausing;
+    private volatile boolean startupComplete;
     private ExecutorService clientPool;
     private ScheduledExecutorService maintenance;
     private ServerSocket serverSocket;
@@ -40,8 +44,26 @@ public final class RedisServer {
         this.store = new RedisDataStore(logger, config, dataDir);
     }
 
-    public void start() throws IOException {
+    public void start() throws IOException { start(false); }
+
+    void startFromDisk() throws IOException { start(true); }
+
+    private void start(boolean strict) throws IOException {
         if (!running.compareAndSet(false, true)) return;
+        try {
+            if (strict) {
+                store.load(true);
+                runAndLogVelenorCompatibilityCheck();
+            }
+            openListener(strict);
+        } catch (IOException | RuntimeException | LinkageError failure) {
+            closeNetwork();
+            store.closeWithoutSaving();
+            throw failure;
+        }
+    }
+
+    private void openListener(boolean strict) throws IOException {
 
         clientPool = Executors.newVirtualThreadPerTaskExecutor();
         maintenance = Executors.newScheduledThreadPool(2, r -> {
@@ -58,33 +80,33 @@ public final class RedisServer {
         }
         serverSocket.bind(new InetSocketAddress(config.bindHost, config.port), config.acceptBacklog);
 
-        if (config.asyncStartupLoad) {
+        if (!strict && config.asyncStartupLoad) {
             store.loadAsync().whenComplete((ok, err) -> {
-                if (err == null) {
-                    logger.info("RedisHost startup recovery finished: {}", store.loadStatus());
-                    runAndLogVelenorCompatibilityCheck();
-                } else {
-                    logger.warn("RedisHost startup recovery failed", err);
+                try {
+                    if (err == null) {
+                        logger.info("RedisHost startup recovery finished: {}", store.loadStatus());
+                        runAndLogVelenorCompatibilityCheck();
+                    } else {
+                        logger.warn("RedisHost startup recovery failed", err);
+                    }
+                } finally {
+                    startupComplete = true;
                 }
             });
             logger.info("RedisHost startup recovery is running asynchronously; data commands return LOADING until recovery finishes.");
-        } else {
-            try {
-                store.load();
-                runAndLogVelenorCompatibilityCheck();
-            } catch (IOException | RuntimeException failure) {
-                shutdown();
-                throw failure;
-            }
+        } else if (!strict) {
+            store.load();
+            runAndLogVelenorCompatibilityCheck();
         }
+        if (strict || !config.asyncStartupLoad) startupComplete = true;
 
         Thread acceptThread = new Thread(this::acceptLoop, "RedisHost-Acceptor");
         acceptThread.setDaemon(true);
         acceptThread.start();
 
-        maintenance.scheduleAtFixedRate(store::maybeSnapshot, 10, 10, TimeUnit.SECONDS);
-        maintenance.scheduleAtFixedRate(store::maybeBackup, 30, 60, TimeUnit.SECONDS);
-        if (config.appendFsync.equals("everysec")) maintenance.scheduleAtFixedRate(store::flushAof, 1, 1, TimeUnit.SECONDS);
+        maintenance.scheduleAtFixedRate(() -> runMaintenance(store::maybeSnapshot), 10, 10, TimeUnit.SECONDS);
+        maintenance.scheduleAtFixedRate(() -> runMaintenance(store::maybeBackup), 30, 60, TimeUnit.SECONDS);
+        if (config.appendFsync.equals("everysec")) maintenance.scheduleAtFixedRate(() -> runMaintenance(store::flushAof), 1, 1, TimeUnit.SECONDS);
 
         logger.info("RedisHost listening on {}:{} with {} DB(s), maxClients={}, backlog={}, keepAlive={}, maxMemory={} MB",
                 config.bindHost, config.port, config.databases, config.maxClients, config.acceptBacklog,
@@ -97,36 +119,59 @@ public final class RedisServer {
         }
     }
 
+    private void runMaintenance(Runnable work) {
+        var read = commandGate.readLock();
+        if (pausing || !read.tryLock()) return;
+        try {
+            if (running.get() && !pausing) work.run();
+        } finally {
+            read.unlock();
+        }
+    }
+
     private void acceptLoop() {
         while (running.get()) {
             try {
                 Socket socket = serverSocket.accept();
-                RedisHostConfig current = config;
-
-                // Enforce the source-IP guard before socket tuning, session allocation,
-                // authentication parsing, or the global max-client accounting. Unknown
-                // sources therefore cannot consume Redis client slots.
-                InetAddress remoteAddress = socket.getInetAddress();
-                if (!current.ipAllowlist.allows(remoteAddress)) {
-                    rejectByAllowlist(socket, remoteAddress);
+                var read = commandGate.readLock();
+                if (pausing || !read.tryLock()) {
+                    socket.close();
                     continue;
                 }
-
-                configureSocket(socket, current);
-                if (current.maxClients > 0 && clients.size() >= current.maxClients) {
-                    rejectedClients.incrementAndGet();
-                    try {
-                        socket.getOutputStream().write(Resp.error("ERR max number of clients reached"));
-                        socket.getOutputStream().flush();
-                    } finally {
+                try {
+                    if (!running.get() || pausing) {
                         socket.close();
+                        continue;
                     }
-                    continue;
+                    RedisHostConfig current = config;
+
+                    // Enforce the source-IP guard before socket tuning, session allocation,
+                    // authentication parsing, or the global max-client accounting. Unknown
+                    // sources therefore cannot consume Redis client slots.
+                    InetAddress remoteAddress = socket.getInetAddress();
+                    if (!current.ipAllowlist.allows(remoteAddress)) {
+                        rejectByAllowlist(socket, remoteAddress);
+                        continue;
+                    }
+
+                    configureSocket(socket, current);
+                    if (current.maxClients > 0 && clients.size() >= current.maxClients) {
+                        rejectedClients.incrementAndGet();
+                        try {
+                            socket.getOutputStream().write(Resp.error("ERR max number of clients reached"));
+                            socket.getOutputStream().flush();
+                        } finally {
+                            socket.close();
+                        }
+                        continue;
+                    }
+                    ClientSession client = new ClientSession(socket, !current.requirePassword);
+                    clients.add(client);
+                    acceptedClients.incrementAndGet();
+                    clientPool.execute(() -> handleClient(client, socket));
+                } finally {
+                    read.unlock();
                 }
-                ClientSession client = new ClientSession(socket, !current.requirePassword);
-                clients.add(client);
-                acceptedClients.incrementAndGet();
-                clientPool.execute(() -> handleClient(client, socket));
             } catch (SocketException e) {
                 if (running.get()) logger.warn("Redis accept socket error", e);
             } catch (Exception e) {
@@ -191,7 +236,7 @@ public final class RedisServer {
                 client.markRead();
                 String cmd = command.text(0).toUpperCase(Locale.ROOT);
                 try {
-                    RedisReply reply = handleCommand(client, command);
+                    RedisReply reply = handleWhileRunning(client, command);
                     if (reply != null) client.send(reply);
                     if (cmd.equals("QUIT")) break;
                 } catch (IllegalArgumentException e) {
@@ -222,6 +267,17 @@ public final class RedisServer {
             if (config.debug && running.get()) {
                 logger.info("Client {} disconnected ({})", client.remote(), disconnectReason);
             }
+        }
+    }
+
+    private RedisReply handleWhileRunning(ClientSession client, Resp.Command command) throws IOException {
+        var read = commandGate.readLock();
+        if (pausing || !read.tryLock()) return RedisReply.error("TRYAGAIN RedisHost is pausing for maintenance");
+        try {
+            if (pausing || !running.get()) return RedisReply.error("TRYAGAIN RedisHost is pausing for maintenance");
+            return handleCommand(client, command);
+        } finally {
+            read.unlock();
         }
     }
 
@@ -552,13 +608,42 @@ public final class RedisServer {
         return velenorCompatibility.summary();
     }
 
-    public void shutdown() {
-        if (!running.compareAndSet(true, false)) return;
+    void stopAndSave() throws IOException {
+        if (!running.get() || !startupComplete || !store.isReady()) throw new IOException("RedisHost must be ready before it can be stopped.");
+        var write = commandGate.writeLock();
+        pausing = true;
+        try {
+            try {
+                if (!write.tryLock(10, TimeUnit.SECONDS)) {
+                    throw new IOException("Active commands or maintenance did not drain; retry stop.");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted while draining RedisHost; stop not completed.", e);
+            }
+            try {
+                store.checkpointForStop();
+                closeNetwork();
+            } finally {
+                write.unlock();
+            }
+        } finally {
+            pausing = false;
+        }
+    }
+
+    private void closeNetwork() {
+        running.set(false);
         try { if (serverSocket != null) serverSocket.close(); } catch (IOException ignored) {}
         for (ClientSession c : clients) c.close();
         clients.clear();
         if (maintenance != null) maintenance.shutdownNow();
         if (clientPool != null) clientPool.shutdownNow();
+    }
+
+    public void shutdown() {
+        if (!running.get()) return;
+        closeNetwork();
         try {
             store.close();
             logger.info("RedisHost saved snapshot and shut down cleanly.");

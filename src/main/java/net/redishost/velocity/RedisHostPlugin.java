@@ -17,11 +17,13 @@ import org.slf4j.Logger;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Plugin(
         id = "redishost",
         name = "RedisHostVelocity",
-        version = "1.1.18",
+        version = "1.1.19",
         description = "Pure Java Redis-compatible host for Minecraft Redis clients",
         authors = {"RedisHostVelocity"}
 )
@@ -29,6 +31,8 @@ public final class RedisHostPlugin {
     private final ProxyServer proxy;
     private final Logger logger;
     private final Path dataDirectory;
+    private final ReentrantLock adminGate = new ReentrantLock();
+    private volatile boolean shuttingDown;
     private RedisServer redisServer;
     private RedisHostConfig config;
 
@@ -41,28 +45,60 @@ public final class RedisHostPlugin {
 
     @Subscribe
     public void onProxyInitialize(ProxyInitializeEvent event) {
+        CommandManager commandManager = proxy.getCommandManager();
+        CommandMeta meta = commandManager.metaBuilder("redishost")
+                .aliases("redishost", "redisserver")
+                .plugin(this)
+                .build();
+        commandManager.register(meta, new RedisHostCommand());
+        adminGate.lock();
         try {
-            this.config = RedisHostConfig.load(dataDirectory);
-            this.redisServer = new RedisServer(new LogSink() {
-                @Override public void info(String message, Object... args) { logger.info(message, args); }
-                @Override public void warn(String message, Object... args) { logger.warn(message, args); }
-                @Override public void error(String message, Throwable throwable) { logger.error(message, throwable); }
-            }, config, dataDirectory);
-            this.redisServer.start();
-            CommandManager commandManager = proxy.getCommandManager();
-            CommandMeta meta = commandManager.metaBuilder("redishost")
-                    .aliases("redishost", "redisserver")
-                    .plugin(this)
-                    .build();
-            commandManager.register(meta, new RedisHostCommand());
+            startRedis(false);
         } catch (Exception e) {
-            logger.error("Failed to start RedisHostVelocity. Fix config/port allocation and restart Velocity.", e);
+            logger.error("Failed to start RedisHostVelocity. Fix the issue, then run redishost start.", e);
+        } finally {
+            adminGate.unlock();
         }
+    }
+
+    private void startRedis(boolean manual) throws IOException {
+        RedisHostConfig nextConfig = RedisHostConfig.load(dataDirectory);
+        RedisServer next = new RedisServer(new LogSink() {
+            @Override public void info(String message, Object... args) { logger.info(message, args); }
+            @Override public void warn(String message, Object... args) { logger.warn(message, args); }
+            @Override public void error(String message, Throwable throwable) { logger.error(message, throwable); }
+        }, nextConfig, dataDirectory);
+        if (manual) next.startFromDisk();
+        else next.start();
+        config = nextConfig;
+        redisServer = next;
     }
 
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
-        if (redisServer != null) redisServer.shutdown();
+        shuttingDown = true;
+        adminGate.lock();
+        try {
+            if (redisServer != null) redisServer.shutdown();
+        } finally {
+            adminGate.unlock();
+        }
+    }
+
+    private void runAdmin(CommandSource src, Runnable work) {
+        if (!adminGate.tryLock()) {
+            src.sendMessage(Component.text("§eRedisHost administration is busy; retry shortly."));
+            return;
+        }
+        try {
+            if (shuttingDown) {
+                src.sendMessage(Component.text("§eVelocity is shutting down."));
+                return;
+            }
+            work.run();
+        } finally {
+            adminGate.unlock();
+        }
     }
 
     private final class RedisHostCommand implements SimpleCommand {
@@ -74,14 +110,47 @@ public final class RedisHostPlugin {
                 src.sendMessage(Component.text("§cNo permission."));
                 return;
             }
-            if (redisServer == null) {
-                src.sendMessage(Component.text("§cRedisHost is not running."));
+            String sub = args.length == 0 ? "status" : args[0].toLowerCase(Locale.ROOT);
+            if (sub.equals("start") || sub.equals("stop")) {
+                // Drain clients and perform disk I/O off the Velocity command thread.
+                Thread.startVirtualThread(() -> runAdmin(src, () -> lifecycle(src, sub)));
                 return;
             }
-            String sub = args.length == 0 ? "status" : args[0].toLowerCase();
+            runAdmin(src, () -> executeCommand(src, sub));
+        }
+
+        private void lifecycle(CommandSource src, String sub) {
+            try {
+                if (sub.equals("stop")) {
+                    if (redisServer == null) {
+                        src.sendMessage(Component.text("§eRedisHost is already stopped."));
+                        return;
+                    }
+                    redisServer.stopAndSave();
+                    redisServer = null;
+                    src.sendMessage(Component.text("§aRedisHost stopped. Snapshot and enabled AOF saved; Velocity is still running."));
+                } else {
+                    if (redisServer != null) {
+                        src.sendMessage(Component.text("§eRedisHost is already started. Stop it before loading files from disk."));
+                        return;
+                    }
+                    startRedis(true);
+                    src.sendMessage(Component.text("§aRedisHost started: " + redisServer.loadStatus()));
+                }
+            } catch (IOException | RuntimeException e) {
+                logger.warn("RedisHost {} failed", sub, e);
+                src.sendMessage(Component.text("§cRedisHost " + sub + " failed: " + e.getMessage()));
+            }
+        }
+
+        private void executeCommand(CommandSource src, String sub) {
+            if (redisServer == null && !sub.equals("help")) {
+                src.sendMessage(Component.text("§eRedisHost is stopped. Use /redishost start to load persistence from disk."));
+                return;
+            }
             switch (sub) {
                 case "status" -> {
-                    src.sendMessage(Component.text("§aRedisHostVelocity §7v1.1.18"));
+                    src.sendMessage(Component.text("§aRedisHostVelocity §7v1.1.19"));
                     src.sendMessage(Component.text("§7Bind: §f" + config.bindHost + ":" + config.port));
                     src.sendMessage(Component.text("§7Clients: §f" + redisServer.clients() + "§7/§f" + (redisServer.maxClients() <= 0 ? "unlimited" : redisServer.maxClients()) + " §7Subscriptions: §f" + redisServer.subscriptions()));
                     src.sendMessage(Component.text("§7Accepted: §f" + redisServer.acceptedClients() + " §7Disconnected: §f" + redisServer.disconnectedClients() + " §7Rejected: §f" + redisServer.rejectedClients() + " §7Allowlist: §f" + redisServer.allowlistRejectedClients()));
@@ -154,6 +223,8 @@ public final class RedisHostPlugin {
                     src.sendMessage(Component.text("§e/redishost status §7- Show embedded Redis/recovery status"));
                     src.sendMessage(Component.text("§e/redishost save §7- Force snapshot/AOF flush"));
                     src.sendMessage(Component.text("§e/redishost backup §7- Create a consistent backup immediately"));
+                    src.sendMessage(Component.text("§e/redishost stop §7- Save and stop the embedded Redis listener"));
+                    src.sendMessage(Component.text("§e/redishost start §7- Validate disk data and start the embedded listener"));
                     src.sendMessage(Component.text("§e/redishost reload §7- Reload hot-safe config values"));
                     src.sendMessage(Component.text("§e/redishost velenorcheck §7- Verify Velenor bounty/community Redis primitives"));
                 }
@@ -164,7 +235,7 @@ public final class RedisHostPlugin {
         @Override
         public List<String> suggest(Invocation invocation) {
             String[] args = invocation.arguments();
-            if (args.length <= 1) return List.of("status", "save", "backup", "reload", "velenorcheck", "bountycheck", "help");
+            if (args.length <= 1) return List.of("status", "save", "backup", "start", "stop", "reload", "velenorcheck", "bountycheck", "help");
             return List.of();
         }
     }

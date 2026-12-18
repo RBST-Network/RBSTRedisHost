@@ -45,6 +45,7 @@ public final class RedisDataStore {
     private volatile BufferedWriter aofRewriteDeltaWriter;
     private volatile Path aofRewriteDeltaPath;
     private final ReentrantLock snapshotLock = new ReentrantLock();
+    private final ReentrantLock aofMaintenanceGate = new ReentrantLock();
     private final ReentrantLock rewriteLock = new ReentrantLock();
     private volatile long lastSnapshotMs;
     private final LogSink logger;
@@ -105,7 +106,10 @@ public final class RedisDataStore {
     public String loadStatus() { return loadStatus; }
     public Throwable loadFailure() { return loadFailure; }
 
-    public synchronized void load() throws IOException {
+    public void load() throws IOException { load(false); }
+
+    // An explicit administrator start must not accept partial replay or empty fallback.
+    synchronized void load(boolean strict) throws IOException {
         loading = true;
         ready = false;
         loadFailure = null;
@@ -114,6 +118,13 @@ public final class RedisDataStore {
         loadStatus = "creating data directory";
         Files.createDirectories(dataDir);
         clearAll();
+
+        if (strict && config.useAof && (!Files.isRegularFile(aofPath) || Files.size(aofPath) == 0)) {
+            throw new IOException("Manual start requires the non-empty AOF when AOF is enabled.");
+        }
+        if (strict && !config.useAof && !Files.isRegularFile(snapshotPath)) {
+            throw new IOException("Manual start requires the snapshot when AOF is disabled.");
+        }
 
         boolean loaded = false;
         boolean loadedFromAof = false;
@@ -124,7 +135,10 @@ public final class RedisDataStore {
         if (config.useAof && Files.exists(aofPath) && Files.size(aofPath) > 0) {
             try {
                 loadStatus = "replaying AOF " + aofPath.getFileName();
-                ReplayStats stats = replayAof(true);
+                ReplayStats stats = replayAof(!strict);
+                if (strict && (stats.badLines != 0 || stats.commandErrors != 0)) {
+                    throw new IOException("AOF replay reported invalid records; last failed line " + stats.lastBadLine);
+                }
                 lastReplayStats = stats;
                 loaded = true;
                 loadedFromAof = true;
@@ -136,11 +150,14 @@ public final class RedisDataStore {
                 loadStatus = "failed: " + e.getMessage();
                 throw e; // Never open an AOF writer or fall back to older data here.
             } catch (IOException e) {
+                if (strict) throw e;
                 clearAll();
                 warn("AOF replay failed completely for {}. Falling back to snapshot if available. Error: {}",
                         aofPath.getFileName(), e.toString());
             }
         }
+
+        if (strict && config.useAof && !loaded) throw new IOException("AOF disappeared during recovery.");
 
         if (!loaded && Files.exists(snapshotPath)) {
             loadStatus = "loading snapshot " + snapshotPath.getFileName();
@@ -150,6 +167,7 @@ public final class RedisDataStore {
         }
 
         if (!loaded) {
+            if (strict) throw new IOException("Snapshot disappeared during recovery.");
             info("No RedisHost persistence data found. Starting with an empty data set.");
         }
 
@@ -168,7 +186,7 @@ public final class RedisDataStore {
         // Do NOT compact by default during startup. On a large 3-day AOF, rewriting immediately can
         // look like a freeze and delays the proxy from becoming usable. After confirming data loaded,
         // run /redishost save or set recovery.compact-after-startup-recovery: true.
-        if (loadedFromAof && config.compactAfterStartupRecovery) {
+        if (!strict && loadedFromAof && config.compactAfterStartupRecovery) {
             try {
                 loadStatus = "compacting after AOF recovery";
                 saveSnapshot();
@@ -441,11 +459,15 @@ public final class RedisDataStore {
                     }
                 }
 
-                if (old != null) old.close();
-                moveReplacing(tmp, aofPath);
-                aofWriterSelectedDb = -1;
-                aofWriter = Files.newBufferedWriter(aofPath, StandardCharsets.UTF_8,
-                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                try {
+                    if (old != null) old.close();
+                    moveReplacing(tmp, aofPath);
+                } finally {
+                    // A failed replacement must not leave the live server writing to a closed stream.
+                    aofWriterSelectedDb = -1;
+                    aofWriter = Files.newBufferedWriter(aofPath, StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                }
                 lastAofRewriteMs = System.currentTimeMillis();
                 changes.set(0);
             }
@@ -702,6 +724,42 @@ public final class RedisDataStore {
         BufferedWriter w = aofWriter;
         if (w == null) return;
         try { synchronized (this) { w.flush(); } } catch (IOException ignored) {}
+    }
+
+    // Caller has suspended client commands and scheduled maintenance.
+    void checkpointForStop() throws IOException {
+        if (!aofMaintenanceGate.tryLock()) throw new IOException("AOF compaction is in progress; retry stop when it finishes.");
+        try {
+            if (!ready) throw new IOException("RedisHost is not ready: " + loadStatus);
+            saveSnapshot(false);
+            forceFile(snapshotPath);
+            if (config.useAof) {
+                rewriteAof();
+                forceFile(aofPath);
+            }
+            ready = false; // Queued compaction must not run after the checkpoint.
+            closeWithoutSaving();
+        } finally {
+            aofMaintenanceGate.unlock();
+        }
+    }
+
+    private static void forceFile(Path file) throws IOException {
+        try (var channel = java.nio.channels.FileChannel.open(file, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+    }
+
+    void closeWithoutSaving() {
+        maintenanceExecutor.shutdownNow();
+        synchronized (this) {
+            BufferedWriter writer = aofWriter;
+            aofWriter = null;
+            if (writer != null) {
+                try { writer.close(); }
+                catch (IOException e) { warn("RedisHost could not close AOF writer: {}", e.toString()); }
+            }
+        }
     }
 
     public void close() throws IOException {
@@ -2582,6 +2640,7 @@ public final class RedisDataStore {
         if (size < config.aofAutoRewriteMinBytes) return;
         if (!aofRewriteQueued.compareAndSet(false, true)) return;
         maintenanceExecutor.submit(() -> {
+            aofMaintenanceGate.lock();
             try {
                 if (loading || !ready || !config.useAof) return;
                 long currentSize = Files.exists(aofPath) ? Files.size(aofPath) : 0L;
@@ -2595,6 +2654,7 @@ public final class RedisDataStore {
                 warn("RedisHost auto AOF compaction failed: {}", t.toString());
             } finally {
                 aofRewriteQueued.set(false);
+                aofMaintenanceGate.unlock();
             }
         });
     }
