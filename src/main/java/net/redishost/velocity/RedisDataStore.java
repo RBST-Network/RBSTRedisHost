@@ -109,6 +109,8 @@ public final class RedisDataStore {
         loading = true;
         ready = false;
         loadFailure = null;
+        loadStatus = "validating script registries";
+        validateScriptRegistries();
         loadStatus = "creating data directory";
         Files.createDirectories(dataDir);
         clearAll();
@@ -128,6 +130,11 @@ public final class RedisDataStore {
                 loadedFromAof = true;
                 info("Loaded RedisHost data from AOF {}: lines={}, commands={}, badLines={}, commandErrors={}, lastBadLine={}",
                         aofPath.getFileName(), stats.lines, stats.commands, stats.badLines, stats.commandErrors, stats.lastBadLine);
+            } catch (UnavailableScriptDuringReplay e) {
+                loading = false;
+                loadFailure = e;
+                loadStatus = "failed: " + e.getMessage();
+                throw e; // Never open an AOF writer or fall back to older data here.
             } catch (IOException e) {
                 clearAll();
                 warn("AOF replay failed completely for {}. Falling back to snapshot if available. Error: {}",
@@ -320,6 +327,11 @@ public final class RedisDataStore {
                     continue;
                 }
 
+                if (parts.get(0).equalsIgnoreCase("EVAL") && cmd.size() > 1) {
+                    String disabled = disabledScript(ScriptResources.sha1(cmd.bytes(1)));
+                    if (disabled != null)
+                        throw new UnavailableScriptDuringReplay("AOF line " + stats.lines + " requires unavailable script " + disabled);
+                }
                 try {
                     RedisReply reply = parts.get(0).equals("RBST_QUEST_COMMIT_V1") ? replayQuestCommit(db(selectedDb), parts) : execute(selectedDb, cmd, false);
                     if (reply != null && reply.isError()) {
@@ -880,6 +892,43 @@ public final class RedisDataStore {
         }
     }
 
+    private static final class UnavailableScriptDuringReplay extends IOException {
+        UnavailableScriptDuringReplay(String message) { super(message); }
+    }
+
+    private static List<ScriptResources<?>> scriptRegistries() {
+        return List.of(AuctionScriptRegistry.resources(), ClanScriptRegistry.resources(),
+                QuestScriptRegistry.resources(), RegionSyncScriptRegistry.resources());
+    }
+
+    private volatile String scriptValidationSummary = "not checked";
+    public String scriptValidationSummary() { return scriptValidationSummary; }
+
+    private void validateScriptRegistries() {
+        int failures = 0;
+        for (ScriptResources<?> registry : scriptRegistries()) {
+            for (String file : registry.repaired()) warn("Verified canonical LF bytes after restoring CRLF resource: {}", file);
+            for (String issue : registry.problems()) {
+                failures++;
+                warn("RedisHost registered script unavailable: {}", issue);
+            }
+        }
+        for (String issue : ProxyScriptRegistry.validationProblems()) {
+            failures++;
+            warn("RedisHost registered script unavailable: {}", issue);
+        }
+        scriptValidationSummary = failures == 0 ? "verified" : "degraded; " + failures + " invalid resource(s)";
+        info("RedisHost registered Lua validation: {}", scriptValidationSummary);
+    }
+
+    private static String disabledScript(String sha) {
+        for (ScriptResources<?> registry : scriptRegistries()) {
+            String disabled = registry.disabledReason(sha);
+            if (disabled != null) return disabled;
+        }
+        return ProxyScriptRegistry.disabledReason(sha);
+    }
+
     /** SCRIPT LOAD deliberately allowlists only scripts whose exact bytes were extracted
      * from the deployed zAuctionHouseRedis 3.0.5 cluster bridge. Unknown scripts are
      * rejected instead of being represented as successful without an engine. */
@@ -889,6 +938,8 @@ public final class RedisDataStore {
             case "LOAD" -> {
                 if (args.size() != 3) return RedisReply.error("ERR wrong number of arguments for 'script|load'");
                 byte[] source = command.bytes(2);
+                String disabled = AuctionScriptRegistry.resources().disabledReason(ScriptResources.sha1(source));
+                if (disabled != null) return RedisReply.error("ERR registered auction script unavailable");
                 AuctionScriptRegistry.Kind kind = AuctionScriptRegistry.identify(source);
                 if (kind == null) return RedisReply.error("ERR unsupported Lua script: RedisHost supports the three audited zAuctionHouseRedis 3.0.5 lock scripts only");
                 String sha = AuctionScriptRegistry.sha1(source);
@@ -946,12 +997,16 @@ public final class RedisDataStore {
         catch (NumberFormatException e) { throw new IllegalArgumentException("value is not an integer or out of range"); }
         if (keyCount < 0 || keyCount > a.size() - 3) throw new IllegalArgumentException("Number of keys can't be greater than number of args");
 
-        AuctionScriptRegistry.Kind kind = AuctionScriptRegistry.identify(command.bytes(1));
+        byte[] body = command.bytes(1);
+        String scriptSha = ScriptResources.sha1(body);
+        String disabled = disabledScript(scriptSha);
+        if (disabled != null) return RedisReply.error("ERR registered Lua script unavailable");
+        AuctionScriptRegistry.Kind kind = AuctionScriptRegistry.resources().identify(scriptSha, body);
         if (kind != null) {
             if (keyCount != 2) return RedisReply.error("ERR zAuctionHouse lock scripts require exactly 2 KEYS");
             return evalAuctionLock(dbi, db, command, a, 3 + keyCount, log, kind);
         }
-        ClanScriptRegistry.Kind clanKind = ClanScriptRegistry.identify(command.bytes(1));
+        ClanScriptRegistry.Kind clanKind = ClanScriptRegistry.resources().identify(scriptSha, body);
         if (clanKind != null) {
             ClanScripts.Result result = ClanScripts.run(clanKind, a.subList(3, 3 + keyCount),
                     a.subList(3 + keyCount, a.size()), key -> {
@@ -988,9 +1043,9 @@ public final class RedisDataStore {
             }
             return result.reply();
         }
-        QuestScriptRegistry.Kind questKind = QuestScriptRegistry.identify(command.bytes(1));
+        QuestScriptRegistry.Kind questKind = QuestScriptRegistry.resources().identify(scriptSha, body);
         if (questKind != null) return evalQuest(dbi, db, questKind, a.subList(3,3+keyCount), a.subList(3+keyCount,a.size()), log);
-        RegionSyncScriptRegistry.Kind regionKind = RegionSyncScriptRegistry.identify(command.bytes(1));
+        RegionSyncScriptRegistry.Kind regionKind = RegionSyncScriptRegistry.resources().identify(scriptSha, body);
         if (regionKind != null) return evalRegionSync(dbi, db, regionKind, a.subList(3,3+keyCount), a.subList(3+keyCount,a.size()), log);
         String script = a.get(1);
         ProxyScriptRegistry.Kind proxyKind = ProxyScriptRegistry.identify(script);

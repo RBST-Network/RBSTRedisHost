@@ -144,7 +144,7 @@ public final class Resp {
     }
 
     public static byte[] simple(String s) { return ("+" + s + "\r\n").getBytes(StandardCharsets.UTF_8); }
-    public static byte[] error(String s) { return ("-" + s + "\r\n").getBytes(StandardCharsets.UTF_8); }
+    public static byte[] error(String s) { return ("-" + s.replace('\r', ' ').replace('\n', ' ') + "\r\n").getBytes(StandardCharsets.UTF_8); }
     public static byte[] integer(long n) { return (":" + n + "\r\n").getBytes(StandardCharsets.UTF_8); }
 
     public static byte[] bulk(String s) {

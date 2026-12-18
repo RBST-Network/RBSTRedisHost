@@ -69,8 +69,13 @@ public final class RedisServer {
             });
             logger.info("RedisHost startup recovery is running asynchronously; data commands return LOADING until recovery finishes.");
         } else {
-            store.load();
-            runAndLogVelenorCompatibilityCheck();
+            try {
+                store.load();
+                runAndLogVelenorCompatibilityCheck();
+            } catch (IOException | RuntimeException failure) {
+                shutdown();
+                throw failure;
+            }
         }
 
         Thread acceptThread = new Thread(this::acceptLoop, "RedisHost-Acceptor");
@@ -192,7 +197,9 @@ public final class RedisServer {
                 } catch (IllegalArgumentException e) {
                     commandErrorsRecovered.incrementAndGet();
                     client.send(RedisReply.error("ERR " + safeErrorMessage(e)));
-                } catch (RuntimeException e) {
+                } catch (RuntimeException | LinkageError e) {
+                    // Keep correctly framed sessions alive for server-side handler failures.
+                    // Broken socket I/O and VM-fatal errors are not recoverable here.
                     commandErrorsRecovered.incrementAndGet();
                     if (config.debug) logger.warn("Recovered Redis command error from {} for {}: {}", client.remote(), cmd, e.toString());
                     client.send(RedisReply.error("ERR command failed without closing the connection"));
@@ -559,6 +566,8 @@ public final class RedisServer {
             logger.warn("RedisHost failed to save cleanly on shutdown", e);
         }
     }
+
+    public String scriptValidationSummary() { return store.scriptValidationSummary(); }
 
     public int clients() { return clients.size(); }
     public int maxClients() { return config.maxClients; }

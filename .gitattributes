@@ -1,0 +1,2 @@
+# Lua compatibility is byte-exact, including the final newline.
+*.lua text eol=lf
