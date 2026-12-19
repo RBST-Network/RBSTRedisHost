@@ -1,3 +1,0 @@
-PASS exact compiled RegionSync constant: clan_credit
-PASS exact compiled RegionSync constant: currency_credit
-PASS exact compiled RegionSync constant: player_snapshot

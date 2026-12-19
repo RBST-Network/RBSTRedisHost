@@ -16,10 +16,10 @@ The host implements a restricted EVAL dispatcher, not general Lua. The caller us
 
 ## Build (Java 21)
 Windows: `gradlew.bat clean build` (PowerShell: `./gradlew.bat clean build`). Linux: `bash gradlew clean build`.
-Expected JAR: `build/libs/RedisHostVelocity-1.1.15.jar`. The genuine Velocity API dependency and Gradle distribution must be available. No JAR is supplied because this environment cannot resolve services.gradle.org. The obsolete 1.1.13 binary-patching helper was removed rather than offering an unverified offline build path.
+Expected JAR: `build/libs/RedisHostVelocity-1.1.15.jar`. The build requires access to the Gradle distribution and the Velocity API.
 
 ## Verification
-`bash test-regionsync128.sh` (standalone Java 21; no Velocity API required) compiles the datastore, RESP server and tests and runs the new suite. Also run `bash test-auction-scripts.sh`, `bash test-clan-scripts.sh`, `bash test-quest-scripts.sh`, `bash test-proxy-scripts.sh`. Tests are standalone Java main classes, not automatically executed by Gradle's default JUnit test task. See test-results/1.1.15-validation.txt.
+`bash test-regionsync128.sh` (standalone Java 21; no Velocity API required) compiles the datastore, RESP server and tests and runs the new suite. Also run `bash test-auction-scripts.sh`, `bash test-clan-scripts.sh`, `bash test-quest-scripts.sh`, `bash test-proxy-scripts.sh`. Tests are standalone Java main classes, not automatically executed by Gradle's default JUnit test task.
 
 ## Safe deployment
 1. Compile with genuine dependencies, stage on an isolated proxy and test RegionSync 1.2.8 against it. Verify the deployed baseline versions.

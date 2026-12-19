@@ -129,9 +129,7 @@ public final class RedisDataStore {
         boolean loaded = false;
         boolean loadedFromAof = false;
 
-        // AOF is the safest authority for this project because it is a full command log.
-        // The old startup path loaded the Java snapshot and then replayed the entire AOF,
-        // which double-applied list/increment-style commands and could corrupt vault data.
+        // Prefer the full AOF. Replaying it after a snapshot would apply some writes twice.
         if (config.useAof && Files.exists(aofPath) && Files.size(aofPath) > 0) {
             try {
                 loadStatus = "replaying AOF " + aofPath.getFileName();
@@ -183,9 +181,7 @@ public final class RedisDataStore {
         loading = false;
         loadStatus = loadedFromAof ? "ready from AOF" : (loaded ? "ready from snapshot" : "ready empty");
 
-        // Do NOT compact by default during startup. On a large 3-day AOF, rewriting immediately can
-        // look like a freeze and delays the proxy from becoming usable. After confirming data loaded,
-        // run /redishost save or set recovery.compact-after-startup-recovery: true.
+        // Avoid delaying startup with a full AOF rewrite unless explicitly configured.
         if (!strict && loadedFromAof && config.compactAfterStartupRecovery) {
             try {
                 loadStatus = "compacting after AOF recovery";
@@ -2581,10 +2577,7 @@ public final class RedisDataStore {
     }
 
     private void ensureMemoryForWrite() {
-        // During AOF recovery this method used to call approximateBytes() for every write.
-        // approximateBytes() scans the entire data set, which turns a huge 1GB+ AOF replay
-        // into an O(n^2)-style startup freeze. Recovery must rebuild the previous data first;
-        // normal maxmemory enforcement resumes after loading is complete.
+        // Skip full memory scans during AOF replay; enforce maxmemory after recovery.
         if (loading) return;
         if (config.maxMemoryBytes <= 0) return;
         if (approximateBytes() < config.maxMemoryBytes) return;
