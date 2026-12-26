@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "net.redishost"
-version = "1.1.19"
+version = "1.1.20"
 
 java {
     toolchain.languageVersion.set(JavaLanguageVersion.of(21))

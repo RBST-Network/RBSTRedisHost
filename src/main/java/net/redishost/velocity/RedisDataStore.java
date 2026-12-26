@@ -347,7 +347,11 @@ public final class RedisDataStore {
                         throw new UnavailableScriptDuringReplay("AOF line " + stats.lines + " requires unavailable script " + disabled);
                 }
                 try {
-                    RedisReply reply = parts.get(0).equals("RBST_QUEST_COMMIT_V1") ? replayQuestCommit(db(selectedDb), parts) : execute(selectedDb, cmd, false);
+                    RedisReply reply = switch (parts.get(0)) {
+                        case "RBST_QUEST_COMMIT_V1" -> replayQuestCommit(db(selectedDb), parts);
+                        case PotTransaction.RECORD -> PotTransaction.apply(db(selectedDb).values, db(selectedDb).expiresAt, parts);
+                        default -> execute(selectedDb, cmd, false);
+                    };
                     if (reply != null && reply.isError()) {
                         stats.commandErrors++;
                         stats.lastBadLine = stats.lines;
@@ -1301,8 +1305,18 @@ public final class RedisDataStore {
     }
     private RedisReply evalRegionSync(int dbi,Database db,RegionSyncScriptRegistry.Kind kind,List<String> k,List<String> a,boolean log)throws IOException{
         if(new HashSet<>(k).size()!=k.size())return regionBadArgs();
-        int nk=switch(kind){case UNLOCK,CLAIM,IMPORT_IP->1;case STARTER->2;case DISCORD->3;case PREPARE,ABSOLUTE,SALE->4;case DELTA->5;case OFFICIAL_CLAN->-1;};
-        int na=switch(kind){case UNLOCK->1;case CLAIM,IMPORT_IP->2;case STARTER->3;case DISCORD->4;case PREPARE->8;case ABSOLUTE,SALE->5;case DELTA->9;case OFFICIAL_CLAN->-1;};
+        if(kind==RegionSyncScriptRegistry.Kind.POT_SETTLE || kind==RegionSyncScriptRegistry.Kind.POT_ROUND) {
+            PotTransaction tx=new PotTransaction(key -> value(db,key));
+            RedisReply reply=kind==RegionSyncScriptRegistry.Kind.POT_SETTLE?tx.settle(k,a):tx.round(k,a);
+            if(tx.journal.size()>1){
+                ensureMemoryForWrite();
+                changed(dbi,tx.journal,log);
+                PotTransaction.apply(db.values,db.expiresAt,tx.journal);
+            }
+            return reply;
+        }
+        int nk=switch(kind){case UNLOCK,CLAIM,IMPORT_IP->1;case STARTER->2;case DISCORD->3;case PREPARE,ABSOLUTE,SALE->4;case DELTA->5;case OFFICIAL_CLAN,POT_ROUND,POT_SETTLE->-1;};
+        int na=switch(kind){case UNLOCK->1;case CLAIM,IMPORT_IP->2;case STARTER->3;case DISCORD->4;case PREPARE->8;case ABSOLUTE,SALE->5;case DELTA->9;case OFFICIAL_CLAN,POT_ROUND,POT_SETTLE->-1;};
         if(nk<0){if(k.size()<5||k.size()>8||a.size()!=k.size())return regionBadArgs();}
         else if(k.size()!=nk||a.size()!=na)return regionBadArgs();
         if(kind==RegionSyncScriptRegistry.Kind.DISCORD){

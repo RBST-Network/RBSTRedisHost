@@ -4,8 +4,10 @@ import java.util.List;
 
 /** Verified, exact allowlist for the RegionSync compatibility handlers. */
 final class RegionSyncScriptRegistry {
-    enum Kind { PREPARE, ABSOLUTE, DELTA, UNLOCK, SALE, CLAIM, STARTER, IMPORT_IP, OFFICIAL_CLAN, DISCORD }
+    enum Kind { PREPARE, ABSOLUTE, DELTA, UNLOCK, SALE, CLAIM, STARTER, IMPORT_IP, OFFICIAL_CLAN, DISCORD, POT_SETTLE, POT_ROUND }
     private static final ScriptResources<Kind> SCRIPTS = new ScriptResources<>("regionsync-scripts", List.of(
+        new ScriptResources.Spec<>(Kind.POT_SETTLE, "pot_settle.lua", "9c5c3b789b0070b89a9891782ca2b87ef5683793"),
+        new ScriptResources.Spec<>(Kind.POT_ROUND, "pot_round.lua", "e05ba97f0e871cc14b20eea69e51f47a96837d32"),
         new ScriptResources.Spec<>(Kind.PREPARE, "prepare.lua", "0700f72797f87c402ac6c0a971e051d6c7af8734"),
         new ScriptResources.Spec<>(Kind.ABSOLUTE, "absolute.lua", "cf3c4426bc714048aced06d81a09bffbbbab1352"),
         new ScriptResources.Spec<>(Kind.DELTA, "delta.lua", "7413ec7bbfa1f3b1edbcea8bc98434c9c89f7a6c"),

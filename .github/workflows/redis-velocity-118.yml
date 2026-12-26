@@ -1,7 +1,7 @@
-name: RedisHostVelocity 1.1.19 verification
+name: RedisHostVelocity 1.1.20 verification
 on:
   push:
-    branches: [release/redis-1.1.19]
+    branches: [release/redis-1.1.20]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,9 +27,9 @@ jobs:
       - name: Verify the packaged RENEW digest and version
         shell: bash
         run: |
-          python -c "import hashlib,json,zipfile; z=zipfile.ZipFile('build/libs/RedisHostVelocity-1.1.19.jar'); assert hashlib.sha1(z.read('auction-scripts/zauctionhouse-renew.lua')).hexdigest()=='873fd5a2fd83ad10a29e271073f7ba8287bed9fe'; assert json.loads(z.read('velocity-plugin.json'))['version']=='1.1.19'"
+          python -c "import hashlib,json,zipfile; z=zipfile.ZipFile('build/libs/RedisHostVelocity-1.1.20.jar'); assert hashlib.sha1(z.read('auction-scripts/zauctionhouse-renew.lua')).hexdigest()=='873fd5a2fd83ad10a29e271073f7ba8287bed9fe'; assert json.loads(z.read('velocity-plugin.json'))['version']=='1.1.20'"
       - uses: actions/upload-artifact@v4
         with:
-          name: RedisHostVelocity-1.1.19-${{ matrix.os }}
-          path: build/libs/RedisHostVelocity-1.1.19.jar
+          name: RedisHostVelocity-1.1.20-${{ matrix.os }}
+          path: build/libs/RedisHostVelocity-1.1.20.jar
           if-no-files-found: error
