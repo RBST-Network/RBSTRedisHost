@@ -23,7 +23,7 @@ import java.util.concurrent.locks.ReentrantLock;
 @Plugin(
         id = "redishost",
         name = "RedisHostVelocity",
-        version = "1.1.19",
+        version = "1.1.20",
         description = "Pure Java Redis-compatible host for Minecraft Redis clients",
         authors = {"RedisHostVelocity"}
 )
@@ -150,7 +150,7 @@ public final class RedisHostPlugin {
             }
             switch (sub) {
                 case "status" -> {
-                    src.sendMessage(Component.text("§aRedisHostVelocity §7v1.1.19"));
+                    src.sendMessage(Component.text("§aRedisHostVelocity §7v1.1.20"));
                     src.sendMessage(Component.text("§7Bind: §f" + config.bindHost + ":" + config.port));
                     src.sendMessage(Component.text("§7Clients: §f" + redisServer.clients() + "§7/§f" + (redisServer.maxClients() <= 0 ? "unlimited" : redisServer.maxClients()) + " §7Subscriptions: §f" + redisServer.subscriptions()));
                     src.sendMessage(Component.text("§7Accepted: §f" + redisServer.acceptedClients() + " §7Disconnected: §f" + redisServer.disconnectedClients() + " §7Rejected: §f" + redisServer.rejectedClients() + " §7Allowlist: §f" + redisServer.allowlistRejectedClients()));
